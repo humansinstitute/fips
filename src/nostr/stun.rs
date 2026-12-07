@@ -106,7 +106,9 @@ async fn perform_stun(
         .await?
         .ok_or_else(|| BootstrapError::Stun(format!("no address for {}", stun_server)))?;
     let udp = UdpSocket::from_std(socket.try_clone()?)?;
-    udp.send_to(&request, addr).await?;
+    udp.send_to(&request, addr)
+        .await
+        .map_err(|err| BootstrapError::Stun(format!("send failed errno={}", errno(&err))))?;
     let mut buf = [0u8; 2048];
     let deadline = tokio::time::Instant::now() + response_timeout;
     let mut rejected = 0u64;
@@ -276,8 +278,17 @@ async fn resolve_udp_target(host: &str, port: u16) -> Result<Option<SocketAddr>,
     if let Ok(ip) = normalized_host.parse::<IpAddr>() {
         return Ok(select_ipv4_target([SocketAddr::new(ip, port)]));
     }
-    let results = lookup_host((normalized_host, port)).await?;
+    let results = lookup_host((normalized_host, port))
+        .await
+        .map_err(|err| BootstrapError::Stun(format!("dns lookup failed errno={}", errno(&err))))?;
     Ok(select_ipv4_target(results))
+}
+
+/// Raw OS error number, or 0 when the error did not come from the OS. Failure
+/// text is built from this number rather than the platform's message so
+/// callers can classify it without parsing libc wording.
+fn errno(err: &std::io::Error) -> i32 {
+    err.raw_os_error().unwrap_or(0)
 }
 
 /// Every socket handed to STUN is bound to the IPv4 wildcard, and sending to
@@ -680,5 +691,28 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn ipv4_socket_cannot_send_to_an_ipv6_destination() {
+        // Deterministic baseline for the wrong-family failure: this is what
+        // taking a leading IPv6 answer did before targets were filtered.
+        let socket = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+        let err = socket
+            .send_to(&[0u8; 20], "[2001:db8::10]:3478".parse::<std::net::SocketAddr>().unwrap())
+            .unwrap_err();
+        assert_ne!(err.raw_os_error(), None);
+    }
+
+    #[tokio::test]
+    async fn send_failure_reports_only_the_os_error_number() {
+        let socket = bind_stun_caller();
+        // Broadcast without SO_BROADCAST is refused locally by the OS, instantly.
+        let err = super::perform_stun(&socket, "255.255.255.255:3478", std::time::Duration::from_secs(1))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.starts_with("stun failed: send failed errno="), "{err}");
+        assert!(!err.contains("255.255"), "{err}");
     }
 }
