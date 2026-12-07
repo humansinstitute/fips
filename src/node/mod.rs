@@ -3310,6 +3310,14 @@ impl Node {
         (outbound_tx, tun_rx)
     }
 
+    /// Initialize every Nostr STUN/traversal UDP socket before its first packet.
+    /// Return an error to reject the socket. Install before `start`; the callback
+    /// runs synchronously and must not re-enter this node.
+    pub fn set_nostr_udp_initializer(&mut self, initialize: crate::nostr::UdpSocketInitializer) {
+        self.supervisor.nostr_udp_initializer = Some(initialize);
+    }
+
+
     /// Set up an **app-owned UDP socket option**: FIPS keeps the socket, and
     /// the embedder gets its raw fd so it can apply a host socket option FIPS
     /// has no basis to choose. Call this after [`Node::new`] and **before**

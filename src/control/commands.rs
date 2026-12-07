@@ -11,6 +11,7 @@ use tracing::debug;
 /// Dispatch a mutating command to the appropriate handler.
 pub async fn dispatch(node: &mut Node, command: &str, params: Option<&Value>) -> Response {
     match command {
+        "connect_nostr" => connect_nostr(node, params).await,
         "connect" => connect(node, params).await,
         "disconnect" => disconnect(node, params).await,
         "probe_start" => probe_start(node, params).await,
@@ -138,6 +139,21 @@ mod tests {
     const OTHER_NPUB: &str = "npub180cvv07tjdrrgpa0j7j7tmnyl2yr6yr7l8j4s3evf6u64th6gkwsyjh6w6";
 
     #[tokio::test]
+    async fn connect_nostr_validates_and_coalesces_selected_identity() {
+        let mut node = test_node();
+        let own = node.identity().npub();
+        assert_eq!(dispatch(&mut node, "connect_nostr", Some(&json!({"npub":"bad"}))).await.status, "error");
+        assert_eq!(dispatch(&mut node, "connect_nostr", Some(&json!({"npub":own}))).await.status, "error");
+        let before = node.config().peers().len();
+        assert_eq!(dispatch(&mut node, "connect_nostr", Some(&json!({"npub":OTHER_NPUB}))).await.status, "ok");
+        assert_eq!(dispatch(&mut node, "connect_nostr", Some(&json!({"npub":OTHER_NPUB}))).await.status, "ok");
+        assert_eq!(node.config().peers().len(), before + 1);
+        let selected = node.config().peers().iter().find(|p| p.npub == OTHER_NPUB).unwrap();
+        assert!(selected.via_nostr);
+        assert!(selected.addresses.is_empty());
+    }
+
+    #[tokio::test]
     async fn probe_poll_unknown_id_errors() {
         let mut node = test_node();
         let resp = dispatch(&mut node, "probe_poll", Some(&json!({"probe_id": 999}))).await;
@@ -197,5 +213,41 @@ mod tests {
         let mut node = test_node();
         let resp = dispatch(&mut node, "probe_cancel", None).await;
         assert_eq!(resp.status, "error");
+    }
+}
+
+/// Queue authenticated rendezvous for a caller-selected identity, preserving
+/// all existing peers and retries. No caller-supplied transport endpoint.
+async fn connect_nostr(node: &mut Node, params: Option<&Value>) -> Response {
+    let Some(npub) = params.and_then(|p| p.get("npub")).and_then(Value::as_str) else {
+        return Response::error("missing 'npub' parameter");
+    };
+    let identity = match crate::PeerIdentity::from_npub(npub) {
+        Ok(identity) => identity,
+        Err(_) => return Response::error("invalid peer npub"),
+    };
+    if identity.node_addr() == node.node_addr() {
+        return Response::error("cannot connect to this node");
+    }
+    let mut peers = node.config().peers().to_vec();
+    if let Some(peer) = peers.iter_mut().find(|p| p.npub == npub) {
+        if peer.via_nostr {
+            return Response::ok(serde_json::json!({"queued":true}));
+        }
+        peer.via_nostr = true;
+    } else {
+        // Bound additions from local callers; selecting a target never evicts
+        // configured peers or authenticated links.
+        if peers.len() >= 64 {
+            return Response::error("peer configuration limit reached");
+        }
+        let mut peer = crate::config::PeerConfig::default();
+        peer.npub = npub.to_owned();
+        peer.via_nostr = true;
+        peers.push(peer);
+    }
+    match node.update_peers(peers).await {
+        Ok(_) => Response::ok(serde_json::json!({"queued":true})),
+        Err(_) => Response::error("could not schedule peer rendezvous"),
     }
 }

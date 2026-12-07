@@ -704,6 +704,7 @@ pub(crate) struct Supervisor {
     /// and fired from the transport-spawn arm of `start()` once the socket is
     /// bound. `None` unless the embedder armed it.
     #[cfg(unix)]
+    pub(in crate::node) nostr_udp_initializer: Option<crate::nostr::UdpSocketInitializer>,
     pub(in crate::node) udp_fd_tx: Option<std::sync::mpsc::Sender<crate::node::AppOwnedUdpSocket>>,
 
     /// Node-side driver state for the Nostr overlay peer-rendezvous
@@ -753,6 +754,7 @@ impl Supervisor {
             dns_local_addr: None,
             #[cfg(unix)]
             udp_fd_tx: None,
+            nostr_udp_initializer: None,
             nostr_rendezvous: crate::nostr::RendezvousDriver::default(),
             lan_rendezvous: None,
             #[cfg(unix)]
