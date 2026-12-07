@@ -18,7 +18,7 @@ pub(crate) use signal::FRESHNESS_SKEW_TOLERANCE_MS;
 
 pub use driver::{AdvertTransportSnapshot, RendezvousDriver};
 pub use handoff::{BootstrapHandoffResult, EstablishedTraversal, is_punch_packet};
-pub use runtime::NostrRendezvous;
+pub use runtime::{NostrRendezvous, UdpSocketInitializer};
 pub use types::{
     ADVERT_IDENTIFIER, ADVERT_KIND, ADVERT_VERSION, BootstrapError, BootstrapEvent,
     CachedOverlayAdvert, NostrFailureDecision, NostrPeerFailureView, NostrRefetchOutcome,

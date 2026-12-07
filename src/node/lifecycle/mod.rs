@@ -1564,9 +1564,10 @@ impl Node {
                     Event::SubstrateUp { child }
                 }
                 Child::Nostr => {
-                    match NostrRendezvous::start(
+                    match NostrRendezvous::start_with_udp_initializer(
                         self.identity(),
                         self.config().node.rendezvous.nostr.clone(),
+                        self.supervisor.nostr_udp_initializer.clone(),
                     )
                     .await
                     {

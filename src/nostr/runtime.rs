@@ -200,7 +200,18 @@ const PUBLIC_UDP_ADDR_FAILURE_TTL: Duration = Duration::from_secs(60);
 const RELAY_STARTUP_OP_TIMEOUT: Duration = Duration::from_secs(5);
 const ADVERT_PUBLISH_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Host-specific options applied before STUN or hole punching can send.
+pub type UdpSocketInitializer = Arc<dyn Fn(&std::net::UdpSocket) -> std::io::Result<()> + Send + Sync>;
+
+fn initialized_udp_socket(initialize: &Option<UdpSocketInitializer>) -> std::io::Result<std::net::UdpSocket> {
+    let socket = std::net::UdpSocket::bind("0.0.0.0:0")?;
+    if let Some(initialize) = initialize { initialize(&socket)?; }
+    socket.set_nonblocking(true)?;
+    Ok(socket)
+}
+
 pub struct NostrRendezvous {
+    udp_initializer: Option<UdpSocketInitializer>,
     client: Client,
     keys: nostr::Keys,
     pubkey: PublicKey,
@@ -289,6 +300,14 @@ impl NostrRendezvous {
         identity: &crate::Identity,
         config: NostrRendezvousConfig,
     ) -> Result<Arc<Self>, BootstrapError> {
+        Self::start_with_udp_initializer(identity, config, None).await
+    }
+
+    pub async fn start_with_udp_initializer(
+        identity: &crate::Identity,
+        config: NostrRendezvousConfig,
+        udp_initializer: Option<UdpSocketInitializer>,
+    ) -> Result<Arc<Self>, BootstrapError> {
         if !config.enabled {
             return Err(BootstrapError::Disabled);
         }
@@ -343,6 +362,7 @@ impl NostrRendezvous {
             config.seen_sessions_max_entries,
         );
         let runtime = Arc::new(Self {
+            udp_initializer,
             client,
             keys,
             pubkey,
@@ -542,17 +562,13 @@ impl NostrRendezvous {
         if self.config.stun_servers.is_empty() {
             return None;
         }
-        let socket = match std::net::UdpSocket::bind("0.0.0.0:0") {
+        let socket = match initialized_udp_socket(&self.udp_initializer) {
             Ok(s) => s,
             Err(err) => {
                 debug!(error = %err, "public-udp-addr: ephemeral bind failed");
                 return None;
             }
         };
-        if let Err(err) = socket.set_nonblocking(true) {
-            debug!(error = %err, "public-udp-addr: set_nonblocking failed");
-            return None;
-        }
         let observed = match super::stun::observe_traversal_addresses(
             &socket,
             &self.config.stun_servers,
@@ -1149,8 +1165,7 @@ impl NostrRendezvous {
             return Err(BootstrapError::MissingRelays(peer_config.npub));
         }
 
-        let base_socket = std::net::UdpSocket::bind(("0.0.0.0", 0))?;
-        base_socket.set_nonblocking(true)?;
+        let base_socket = initialized_udp_socket(&self.udp_initializer)?;
 
         // This drains every datagram on the traversal socket until the STUN
         // deadline, so it must complete before any punch can be in flight: a
@@ -1423,8 +1438,7 @@ impl NostrRendezvous {
             return Err(BootstrapError::MissingRelays(offer.sender_npub.clone()));
         }
 
-        let base_socket = std::net::UdpSocket::bind(("0.0.0.0", 0))?;
-        base_socket.set_nonblocking(true)?;
+        let base_socket = initialized_udp_socket(&self.udp_initializer)?;
         // This drains every datagram on the traversal socket until the STUN
         // deadline, so it must complete before any punch can be in flight: a
         // retry or re-observation once punching has started would swallow the
@@ -1937,6 +1951,7 @@ impl NostrRendezvous {
             config.seen_sessions_max_entries,
         );
         Self {
+            udp_initializer: None,
             client,
             keys,
             pubkey,
@@ -2029,5 +2044,23 @@ impl NostrRendezvous {
     /// or a running traversal task.
     pub(crate) fn push_event_for_test(&self, event: BootstrapEvent) {
         let _ = self.event_tx.send(event);
+    }
+}
+
+#[cfg(test)]
+mod host_udp_tests {
+    use super::*;
+    #[test]
+    fn host_udp_initialization_is_required_before_socket_escapes() {
+        let called = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let seen = called.clone();
+        let initialize: UdpSocketInitializer = Arc::new(move |socket| {
+            assert_ne!(socket.local_addr()?.port(), 0);
+            seen.store(true, std::sync::atomic::Ordering::SeqCst);
+            Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "host refused"))
+        });
+        assert_eq!(initialized_udp_socket(&Some(initialize)).unwrap_err().kind(), std::io::ErrorKind::PermissionDenied);
+        assert!(called.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(initialized_udp_socket(&None).is_ok());
     }
 }
