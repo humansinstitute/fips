@@ -274,10 +274,18 @@ async fn resolve_udp_target(host: &str, port: u16) -> Result<Option<SocketAddr>,
         .unwrap_or(host);
 
     if let Ok(ip) = normalized_host.parse::<IpAddr>() {
-        return Ok(Some(SocketAddr::new(ip, port)));
+        return Ok(select_ipv4_target([SocketAddr::new(ip, port)]));
     }
-    let mut results = lookup_host((normalized_host, port)).await?;
-    Ok(results.next())
+    let results = lookup_host((normalized_host, port)).await?;
+    Ok(select_ipv4_target(results))
+}
+
+/// Every socket handed to STUN is bound to the IPv4 wildcard, and sending to
+/// an IPv6 destination from it fails immediately. A resolver on an IPv6-only
+/// or DNS64 network lists synthesized IPv6 answers first, so taking the first
+/// result there would fail every server before a packet leaves the host.
+fn select_ipv4_target(results: impl IntoIterator<Item = SocketAddr>) -> Option<SocketAddr> {
+    results.into_iter().find(SocketAddr::is_ipv4)
 }
 
 fn local_addresses_from_port(port: u16) -> Vec<String> {
@@ -643,5 +651,34 @@ mod tests {
         .unwrap();
         responder.join().unwrap();
         assert_eq!(mapped.to_string(), "198.51.100.9:4242");
+    }
+
+    #[test]
+    fn ipv4_socket_skips_leading_ipv6_answers() {
+        let results: Vec<std::net::SocketAddr> = vec![
+            "[64:ff9b::4a7d:fa81]:19302".parse().unwrap(),
+            "[2001:db8::1]:19302".parse().unwrap(),
+            "74.125.250.129:19302".parse().unwrap(),
+        ];
+        assert_eq!(
+            super::select_ipv4_target(results).unwrap().to_string(),
+            "74.125.250.129:19302"
+        );
+    }
+
+    #[test]
+    fn ipv6_only_answers_have_no_usable_target() {
+        let results: Vec<std::net::SocketAddr> = vec!["[64:ff9b::4a7d:fa81]:19302".parse().unwrap()];
+        assert!(super::select_ipv4_target(results).is_none());
+    }
+
+    #[tokio::test]
+    async fn ipv6_literal_is_not_selected_for_the_ipv4_socket() {
+        assert!(
+            super::resolve_udp_target("[2001:db8::10]", 3478)
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 }
